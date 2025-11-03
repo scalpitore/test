@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# -------------------------------------------------------
+# Minimal n8n LXC installer for Proxmox
+# - Maakt een Debian 12 container aan
+# - Installeert Node.js + n8n + pm2
+# - Geen OpenAI of Confluence vars, enkel basisconfig
+# -------------------------------------------------------
+
+# ======= CONFIG - PAS AAN =======
+CTID=200
+HOSTNAME="n8n-lxc"
+STORAGE="local-lvm"
+TEMPLATE="debian-12-standard_12.2-1_amd64.tar.zst"
+BRIDGE="vmbr0"
+IP="10.20.30.70/24"
+GW="10.20.30.1"
+CORES=2
+MEMORY=2048
+DISK_SIZE="50G"
+ROOT_PW="234@#$WERwer"
+N8N_DOMAIN="n8n.casapitta.nl"   # publieke domeinnaam (voor webhooks)
+# =================================
+
+echo "==> Creëer LXC ${CTID} (${HOSTNAME})..."
+pveam update >/dev/null || true
+pct create "$CTID" "${STORAGE}:vztmpl/${TEMPLATE}" \
+  -hostname "$HOSTNAME" \
+  -password "$ROOT_PW" \
+  -rootfs "${STORAGE}:${DISK_SIZE}" \
+  -cores "$CORES" \
+  -memory "$MEMORY" \
+  -net0 "name=eth0,bridge=${BRIDGE},ip=${IP},gw=${GW}" \
+  -features "nesting=1,keyctl=1" \
+  -unprivileged 1
+
+pct start "$CTID"
+sleep 4
+
+echo "==> Installeer afhankelijkheden..."
+pct exec "$CTID" -- bash -lc "apt-get update -y && apt-get install -y curl sudo gnupg ca-certificates build-essential wget git lsb-release"
+pct exec "$CTID" -- bash -lc "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs"
+pct exec "$CTID" -- bash -lc "npm install -g n8n@latest pm2@latest --unsafe-perm=true"
+
+# Gebruiker en pm2-setup
+pct exec "$CTID" -- bash -lc "id -u n8n >/dev/null 2>&1 || useradd -m -s /bin/bash n8n"
+pct exec "$CTID" -- bash -lc "mkdir -p /home/n8n/.n8n && chown -R n8n:n8n /home/n8n"
+
+# n8n env file
+pct exec "$CTID" -- bash -lc "cat >/etc/n8n.env <<EOF
+N8N_HOST=0.0.0.0
+N8N_PORT=5678
+N8N_PROTOCOL=http
+WEBHOOK_URL=https://${N8N_DOMAIN}/
+EOF"
+
+# Wrapper script voor pm2
+pct exec "$CTID" -- bash -lc "cat >/usr/local/bin/n8n-run <<'EOS'
+#!/usr/bin/env bash
+set -a
+[ -f /etc/n8n.env ] && source /etc/n8n.env
+set +a
+exec /usr/bin/env node /usr/bin/n8n "$@"
+EOS
+chmod +x /usr/local/bin/n8n-run"
+
+# Start n8n via pm2
+pct exec "$CTID" -- bash -lc "sudo -u n8n pm2 start /usr/local/bin/n8n-run --name n8n -- -p 5678"
+pct exec "$CTID" -- bash -lc "sudo -u n8n pm2 save"
+pct exec "$CTID" -- bash -lc "sudo -u n8n pm2 startup systemd -u n8n --hp /home/n8n | tail -n 1 >/root/pm2_start.sh && bash /root/pm2_st
